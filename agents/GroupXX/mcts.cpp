@@ -18,6 +18,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace std;
@@ -29,7 +30,7 @@ static inline int other(int p) { return 3 - p; }
 static const int DX[6] = {-1, -1, 0, 1, 1, 0};
 static const int DY[6] = {0, 1, 1, 0, -1, -1};
 
-// ---------------------------------------------------------------- RNG
+// RNG
 struct Rng {
     uint64_t s;
     explicit Rng(uint64_t seed) : s(seed ? seed : 0x9E3779B97F4A7C15ULL) {}
@@ -42,7 +43,7 @@ struct Rng {
     inline int below(int n) { return (int)((next() >> 11) % (uint64_t)n); }
 };
 
-// ---------------------------------------------------------------- board geometry
+// board geometry
 struct Geo {
     int n = 11, cells = 121;
     vector<array<int, 6>> nb;  // -1 if off board
@@ -63,8 +64,8 @@ struct Geo {
 // Did 'p' connect its two sides on board 'b'?
 static bool connected(const vector<int8_t>& b, int p) {
     const int n = G.n;
-    static vector<int> stack;
-    static vector<uint8_t> seen;
+    static thread_local vector<int> stack;
+    static thread_local vector<uint8_t> seen;
     stack.clear();
     seen.assign(G.cells, 0);
     for (int i = 0; i < n; ++i) {
@@ -90,7 +91,7 @@ static bool connected(const vector<int8_t>& b, int p) {
     return false;
 }
 
-// ---------------------------------------------------------------- tree
+// tree
 struct Node {
     int move;          // cell played to reach this node
     int firstChild;    // index into pool, -1 if not expanded
@@ -110,7 +111,7 @@ struct Searcher {
     vector<int> empties;
     vector<int> path;
 
-    Searcher() : rng((uint64_t)Clock::now().time_since_epoch().count()) {}
+    explicit Searcher(uint64_t seed) : rng(seed) {}
 
     int newNode(int move) {
         pool.push_back({move, -1, 0, 0.f, 0.f, 0.f, 0.f});
@@ -251,46 +252,66 @@ struct Searcher {
         }
     }
 
-    int search(const vector<int8_t>& b, int player, double seconds) {
+    // Run MCTS until the deadline. Afterwards pool[0]'s children hold the root statistics.
+    long run(const vector<int8_t>& b, int player, Clock::time_point deadline) {
         pool.clear();
-        pool.reserve(1 << 22);
+        pool.reserve(3'200'000);
         rootBoard = b;
         rootPlayer = player;
         newNode(-1);
         expand(0, b);
-
-        auto deadline = Clock::now() + chrono::duration<double>(seconds);
         long iters = 0;
         while (true) {
             for (int k = 0; k < 256; ++k) iterate();
             iters += 256;
             if (Clock::now() >= deadline) break;
-            if (pool.size() > (size_t)12'000'000) break;  // memory guard
+            if (pool.size() > (size_t)3'000'000) break;  // per-thread memory guard
         }
-
-        int best = -1;
-        float bestN = -1;
-        for (int i = 0; i < pool[0].numChildren; ++i) {
-            const Node& ch = pool[pool[0].firstChild + i];
-            if (ch.visits > bestN) {
-                bestN = ch.visits;
-                best = ch.move;
-            }
-        }
-        if (getenv("HEX_MCTS_DEBUG") && best >= 0) {
-            float wr = 0;
-            for (int i = 0; i < pool[0].numChildren; ++i) {
-                const Node& ch = pool[pool[0].firstChild + i];
-                if (ch.move == best) wr = ch.wins / max(1.f, ch.visits);
-            }
-            fprintf(stderr, "[mcts] iters=%ld nodes=%zu budget=%.2fs move=(%d,%d) winrate=%.3f\n", iters,
-                    pool.size(), seconds, best / G.n, best % G.n, wr);
-        }
-        return best;
+        return iters;
     }
 };
 
-// ---------------------------------------------------------------- decision logic
+#ifndef NTHREADS
+#define NTHREADS 8
+#endif
+
+// Root parallelism: every worker searches its own tree; sum the root children's stats.
+static int parallelSearch(vector<Searcher>& W, const vector<int8_t>& b, int player, double seconds) {
+    Clock::time_point deadline = Clock::now() + chrono::duration_cast<Clock::duration>(chrono::duration<double>(seconds));
+    vector<long> iters(W.size(), 0);
+    vector<thread> th;
+    for (size_t t = 1; t < W.size(); ++t)
+        th.emplace_back([&, t] { iters[t] = W[t].run(b, player, deadline); });
+    iters[0] = W[0].run(b, player, deadline);  // main thread works too
+    for (auto& x : th) x.join();
+
+    // All workers expanded the root identically, so child i is the same move everywhere.
+    const Node& r0 = W[0].pool[0];
+    int best = -1;
+    float bestN = -1.f, bestWins = 0.f;
+    for (int i = 0; i < r0.numChildren; ++i) {
+        float v = 0.f, w = 0.f;
+        for (auto& s : W) {
+            const Node& ch = s.pool[s.pool[0].firstChild + i];
+            v += ch.visits;
+            w += ch.wins;
+        }
+        if (v > bestN) {
+            bestN = v;
+            bestWins = w;
+            best = W[0].pool[r0.firstChild + i].move;
+        }
+    }
+    if (getenv("HEX_MCTS_DEBUG") && best >= 0) {
+        long total = 0;
+        for (long x : iters) total += x;
+        fprintf(stderr, "[mcts] threads=%zu iters=%ld budget=%.2fs move=(%d,%d) winrate=%.3f\n", W.size(), total,
+                seconds, best / G.n, best % G.n, bestWins / max(1.f, bestN));
+    }
+    return best;
+}
+
+// decision logic
 static int immediateWin(vector<int8_t>& b, int p) {
     for (int c = 0; c < G.cells; ++c)
         if (b[c] == EMPTY) {
@@ -303,7 +324,7 @@ static int immediateWin(vector<int8_t>& b, int p) {
 }
 
 static bool shouldSwap(const vector<int8_t>& b) {
-    // Swap if the opponent's opening stone is away from the edge; edge openings are weak.
+    // Swap if the opponent's opening stone is away from the edge
     const int n = G.n;
     for (int c = 0; c < G.cells; ++c)
         if (b[c] != EMPTY) {
@@ -323,7 +344,12 @@ int main(int argc, char** argv) {
     ios::sync_with_stdio(false);
     int size = argc > 1 ? atoi(argv[1]) : 11;
     G.init(size);
-    Searcher S;
+    vector<Searcher> workers;
+    {
+        uint64_t base = (uint64_t)Clock::now().time_since_epoch().count();
+        for (int t = 0; t < NTHREADS; ++t)  // splitmix-style spread so seeds are not correlated
+            workers.emplace_back((base + 0x9E3779B97F4A7C15ULL * (uint64_t)(t + 1)) * 0xBF58476D1CE4E5B9ULL);
+    }
 
     string line;
     while (getline(cin, line)) {
@@ -384,7 +410,7 @@ int main(int argc, char** argv) {
             budget = min(budget, 12.0);
             budget = min(budget, max(0.05, secLeft - 3.0));
             budget = max(budget, 0.05);
-            move = S.search(b, me, budget);
+            move = parallelSearch(workers, b, me, budget);
         }
         if (move < 0 || b[move] != EMPTY) {
             for (int c = 0; c < G.cells; ++c)
