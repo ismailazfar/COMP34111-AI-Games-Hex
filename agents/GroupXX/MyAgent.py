@@ -29,7 +29,7 @@ def _binary_path() -> str:
 
 
 class MyAgent(AgentBase):
-    """Hex agent: Monte Carlo Tree Search (UCT + RAVE) implemented in C++ (mcts.cpp).
+    """Hex agent: Monte Carlo Tree Search (UCT + RAVE, shared tree over 8 threads) in C++ (mcts.cpp).
     This class only forwards the board to the C++ process and reads back its move."""
 
     def __init__(self, colour: Colour):
