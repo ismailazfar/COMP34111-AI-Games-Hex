@@ -11,8 +11,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = os.path.join(HERE, "mcts.cpp")
 BINARY = os.path.join(HERE, "mcts-hex")
 
-# Total thinking time we allow ourselves (the engine limit is 5 minutes per player).
-TIME_BUDGET_S = 5 * 60 - 15
+# Total thinking time we allow ourselves per game. The engine allows 5 minutes per player, but
+# speed is marked by rank, and in testing a 40 s budget (about 10 s actually used per game) still
+# beat every one of last year's bots. Raise it towards 285 for more strength, lower it for speed.
+TIME_BUDGET_S = 40
 
 
 def _binary_path() -> str:
