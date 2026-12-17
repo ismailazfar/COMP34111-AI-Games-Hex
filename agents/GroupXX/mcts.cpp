@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <string>
+#include <unordered_map>
 #include <memory>
 #include <cstdlib>
 #include <chrono>
@@ -505,16 +507,63 @@ static int immediateWin(vector<int8_t>& b, int p) {
     return -1;
 }
 
+// ---------------------------------------------------------------------------
+// Opening knowledge (11x11), see tools/README_book.md:
+//  - SWAP_11: MoHex 2.0's 11x11 swap map (benzene share/swap-moves.txt): 1 = the opening
+//    favours the first player, so take it over.
+//  - opening_book.inc: positions -> move, each computed by MoHex 2.0 (10 s, 2 threads).
+//    Key = 121 chars ('0' empty, 'R', 'B') + side to move ('R'/'B'). Looked up directly and
+//    through the 180-degree rotation, which maps a Hex position onto an equivalent one.
+static const char* SWAP_11 =
+    "00000000001"
+    "11111011111"
+    "11111111110"
+    "11111111111"
+    "11111111111"
+    "11111111111"
+    "11111111111"
+    "11111111111"
+    "01111111111"
+    "11111111111"
+    "10000000000";
+
+struct BookEntry {
+    const char* key;
+    short move;
+};
+#include "opening_book.inc"
+
 static bool shouldSwap(const vector<int8_t>& b) {
-    // Swap if the opponent's opening stone is away from the edge
     const int n = G.n;
     for (int c = 0; c < G.cells; ++c)
         if (b[c] != EMPTY) {
-            int x = c / n, y = c % n;
-            bool onEdge = (x == 0 || y == 0 || x == n - 1 || y == n - 1);
-            return !onEdge;
+            if (n == 11) return SWAP_11[c] == '1';
+            int x = c / n, y = c % n;  // other sizes: swap anything off the edge
+            return !(x == 0 || y == 0 || x == n - 1 || y == n - 1);
         }
     return false;
+}
+
+static int bookMove(const vector<int8_t>& b, int me) {
+    if (G.n != 11) return -1;
+    static unordered_map<string, int> book;
+    if (book.empty())
+        for (const BookEntry& e : BOOK) book.emplace(e.key, e.move);
+    string k(G.cells + 1, '0'), r(G.cells + 1, '0');
+    for (int c = 0; c < G.cells; ++c) {
+        char ch = b[c] == RED ? 'R' : b[c] == BLUE ? 'B' : '0';
+        k[c] = ch;
+        r[G.cells - 1 - c] = ch;
+    }
+    k[G.cells] = r[G.cells] = (me == RED) ? 'R' : 'B';
+    auto it = book.find(k);
+    if (it != book.end() && it->second >= 0 && b[it->second] == EMPTY) return it->second;
+    it = book.find(r);
+    if (it != book.end() && it->second >= 0) {
+        int m = G.cells - 1 - it->second;
+        if (b[m] == EMPTY) return m;
+    }
+    return -1;
 }
 
 static string fmt(int c) {
@@ -586,6 +635,13 @@ int main(int argc, char** argv) {
             // Opening: a modest edge-adjacent move that is not worth swapping.
             move = 2 * n + 0;  // (2, 0)
             decided = true;
+        }
+        if (!decided) {
+            int bm = bookMove(b, me);
+            if (bm >= 0) {
+                move = bm;
+                decided = true;
+            }
         }
         if (!decided) {
             int w = immediateWin(b, me);
