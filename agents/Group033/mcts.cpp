@@ -1,19 +1,7 @@
-// MCTS Hex agent (UCT + RAVE, bridge- and edge-aware random playouts).
-//
-// Search: one tree shared by all threads (lock-free, virtual loss), so 8 threads build one deep
-// tree instead of 8 shallow ones. New nodes start with prior knowledge (bridges, contact with our
-// stones, answering the opponent's last move) stored as RAVE statistics.
-// Playouts: random fill that saves threatened bridges and threatened second-row edge templates.
-// Time: the subtree under the actual moves is kept between turns (tree reuse), and a search stops
-// early once the most-visited move can no longer be overtaken in the time left.
-//
-// Protocol (one request per line on stdin, one reply per line on stdout):
-//   request:  <R|B> <board> <turn> <ms_left>
-//             board = rows joined by commas, each tile R, B or 0 (row = x)
-//   reply:    x,y        or   -1,-1 to swap
-//
-// Red connects the top row (x = 0) to the bottom row (x = N-1).
-// Blue connects the left column (y = 0) to the right column (y = N-1).
+// Hex MCTS agent (UCT + RAVE) with bridge-aware playouts.
+// Input:  <R|B> <board> <turn> <ms_left>   board rows split by commas
+// Output: x,y   (or -1,-1 to swap)
+// Red joins top to bottom, Blue joins left to right.
 
 #include <algorithm>
 #include <array>
@@ -102,11 +90,7 @@ static bool connected(const vector<int8_t>& b, int p) {
     return false;
 }
 
-// tree (shared by all threads: lock-free, with virtual loss)
-//
-// Every thread searches the same tree. A thread that walks through a node adds a visit straight
-// away (a "virtual loss"), so other threads spread out instead of all following the same line.
-// Statistics are atomics updated with relaxed compare-and-swap; a lost race only costs one sample.
+// shared search tree (all threads, virtual loss)
 
 static inline void addf(atomic<float>& a, float v) {
     float cur = a.load(memory_order_relaxed);
@@ -115,11 +99,11 @@ static inline void addf(atomic<float>& a, float v) {
 }
 
 struct Node {
-    int move;                 // cell played to reach this node
-    atomic<int> firstChild;   // -1 not expanded, -2 being expanded, else index of first child
+    int move;
+    atomic<int> firstChild;   // -1 none, -2 expanding
     int numChildren;
-    atomic<float> wins, visits;          // from the view of the player who made 'move'
-    atomic<float> raveWins, raveVisits;  // AMAF statistics (seeded with prior knowledge)
+    atomic<float> wins, visits;
+    atomic<float> raveWins, raveVisits;
 };
 
 struct Tree {
@@ -129,15 +113,14 @@ struct Tree {
     atomic<bool> full{false};
     vector<int8_t> rootBoard;
     int rootPlayer = RED;
-    int root = 0;                 // index of the current root (changes when a subtree is reused)
-    atomic<bool> stop{false};     // set when the best move can no longer change
-    bool valid = false;           // the tree belongs to the game in progress
+    int root = 0;
+    atomic<bool> stop{false};
+    bool valid = false;
 
     void reserve(size_t n) {
         pool.reset(new Node[n]);
         cap = n;
     }
-    // Returns the index of 'count' fresh nodes, or -1 when the pool is full.
     long alloc(int count) {
         if (full.load(memory_order_relaxed)) return -1;
         size_t start = used.fetch_add((size_t)count, memory_order_relaxed);
@@ -159,9 +142,7 @@ struct Tree {
     }
 };
 
-// Prior knowledge for a move by 'p' at empty cell 'c', as a win rate around 0.5.
-// Rewards bridges and contact with our own stones and answering the opponent's last move;
-// penalises filling our own shape, cramming among opponent stones and our own first row.
+// simple move prior (bridges, contact, answering last move)
 static float prior(const vector<int8_t>& b, int c, int p, int lastMove) {
     const int n = G.n;
     float score = 0.f;
@@ -190,8 +171,6 @@ static float prior(const vector<int8_t>& b, int c, int p, int lastMove) {
 static const float PRIOR_VISITS = 20.f;
 static const int EXPAND_AT = 10;
 
-// Expand node 'idx' (children = moves by 'p'). Returns false if another thread got there first
-// or the pool is full.
 static bool expandNode(Tree& T, int idx, const vector<int8_t>& b, int p, int lastMove) {
     int expected = -1;
     if (!T.pool[idx].firstChild.compare_exchange_strong(expected, -2, memory_order_acq_rel)) return false;
@@ -224,7 +203,6 @@ struct Searcher {
 
     explicit Searcher(uint64_t seed) : rng(seed) {}
 
-    // UCT-RAVE child selection
     int select(Tree& T, int idx, int first) {
         const Node& parent = T.pool[idx];
         const float logN = logf(parent.visits.load(memory_order_relaxed) + 1.f);
@@ -248,7 +226,7 @@ struct Searcher {
         return best;
     }
 
-    // If the opponent just played 'c', find a cell that restores one of 'me''s bridges.
+    // save a bridge the opponent just cut into
     int bridgeReply(int c, int me) {
         const auto& nb = G.nb[c];
         int found[6], k = 0;
@@ -261,8 +239,7 @@ struct Searcher {
         return found[rng.below(k)];
     }
 
-    // If the opponent just played 'c' on one of 'me''s own edges, and one of 'me''s stones on the
-    // second row relied on 'c' and one other edge cell to reach that edge, take the other cell.
+    // keep a second-row stone connected to its edge
     int edgeReply(int c, int me) {
         const int n = G.n;
         const int x = c / n, y = c % n;
@@ -287,7 +264,6 @@ struct Searcher {
         return found[rng.below(k)];
     }
 
-    // Random fill with bridge and edge replies; returns winner. 'board' holds the final position.
     int playout(int toMove, int lastMove) {
         empties.clear();
         for (int c = 0; c < G.cells; ++c)
@@ -322,7 +298,6 @@ struct Searcher {
         while (true) {
             int first = T.pool[idx].firstChild.load(memory_order_acquire);
             if (first < 0) {
-                // leaf: expand once it has been visited enough, then step into one child
                 if (first == -1 && T.pool[idx].visits.load(memory_order_relaxed) >= EXPAND_AT &&
                     !connected(board, other(p)) && expandNode(T, idx, board, p, last))
                     continue;
@@ -330,7 +305,7 @@ struct Searcher {
             }
             if (T.pool[idx].numChildren == 0) break;
             idx = select(T, idx, first);
-            addf(T.pool[idx].visits, 1.f);  // virtual loss, kept as the real visit
+            addf(T.pool[idx].visits, 1.f);
             board[T.pool[idx].move] = (int8_t)p;
             last = T.pool[idx].move;
             p = other(p);
@@ -339,7 +314,7 @@ struct Searcher {
 
         int winner = playout(p, last);
 
-        // backpropagation (+ RAVE / AMAF using the final board's ownership)
+        // backprop + RAVE
         int mover = T.rootPlayer;
         for (size_t i = 0; i < path.size(); ++i) {
             Node& nd = T.pool[path[i]];
@@ -359,7 +334,6 @@ struct Searcher {
         }
     }
 
-    // 'checker' (thread 0) also decides whether to stop early.
     long run(Tree& T, Clock::time_point start, Clock::time_point deadline, bool checker) {
         long iters = 0;
         const float rootStart = T.pool[T.root].visits.load(memory_order_relaxed);
@@ -375,8 +349,7 @@ struct Searcher {
         return iters;
     }
 
-    // Early stop: the most-visited move cannot be overtaken in the time left, or the result is
-    // already clear either way. Only after a quarter of the budget, so short searches are unchanged.
+    // stop early if the best move can't change
     static bool canStopEarly(Tree& T, Clock::time_point start, Clock::time_point now, Clock::time_point deadline,
                              float rootStart) {
         double used = chrono::duration<double>(now - start).count();
@@ -415,7 +388,6 @@ struct Searcher {
 
 static Tree TREE;
 
-// Child of node 'idx' reached by playing 'move', or -1.
 static int childWithMove(Tree& T, int idx, int move) {
     int first = T.pool[idx].firstChild.load();
     if (first < 0) return -1;
@@ -424,8 +396,6 @@ static int childWithMove(Tree& T, int idx, int move) {
     return -1;
 }
 
-// ourMove / oppMove: the two moves played since the previous search (-1 if unknown); when both are
-// known and that part of the old tree was explored, the search continues from it (tree reuse).
 static int parallelSearch(vector<Searcher>& W, const vector<int8_t>& b, int player, int lastMove, double seconds,
                           int ourMove = -1, int oppMove = -1) {
     Clock::time_point start = Clock::now();
@@ -434,7 +404,7 @@ static int parallelSearch(vector<Searcher>& W, const vector<int8_t>& b, int play
     if (!T.pool) T.reserve(POOL_NODES);
 
     int reuse = -1;
-    // reuse only if the old root position + our move + their move is exactly this position
+    // reuse the old tree if the position follows on from it
     bool samePath = T.valid && ourMove >= 0 && oppMove >= 0 && T.rootPlayer == player &&
                     (int)T.rootBoard.size() == G.cells && T.rootBoard[ourMove] == EMPTY && T.rootBoard[oppMove] == EMPTY;
     if (samePath) {
@@ -507,13 +477,7 @@ static int immediateWin(vector<int8_t>& b, int p) {
     return -1;
 }
 
-// ---------------------------------------------------------------------------
-// Opening knowledge (11x11), see tools/README_book.md:
-//  - SWAP_11: MoHex 2.0's 11x11 swap map (benzene share/swap-moves.txt): 1 = the opening
-//    favours the first player, so take it over.
-//  - opening_book.inc: positions -> move, each computed by MoHex 2.0 (10 s, 2 threads).
-//    Key = 121 chars ('0' empty, 'R', 'B') + side to move ('R'/'B'). Looked up directly and
-//    through the 180-degree rotation, which maps a Hex position onto an equivalent one.
+// opening book + swap map from MoHex 2.0 (see tools/README_book.md)
 static const char* SWAP_11 =
     "00000000001"
     "11111011111"
@@ -538,7 +502,7 @@ static bool shouldSwap(const vector<int8_t>& b) {
     for (int c = 0; c < G.cells; ++c)
         if (b[c] != EMPTY) {
             if (n == 11) return SWAP_11[c] == '1';
-            int x = c / n, y = c % n;  // other sizes: swap anything off the edge
+            int x = c / n, y = c % n;
             return !(x == 0 || y == 0 || x == n - 1 || y == n - 1);
         }
     return false;
@@ -578,7 +542,7 @@ int main(int argc, char** argv) {
     vector<Searcher> workers;
     {
         uint64_t base = (uint64_t)Clock::now().time_since_epoch().count();
-        for (int t = 0; t < NTHREADS; ++t)  // splitmix-style spread so seeds are not correlated
+        for (int t = 0; t < NTHREADS; ++t)
             workers.emplace_back((base + 0x9E3779B97F4A7C15ULL * (uint64_t)(t + 1)) * 0xBF58476D1CE4E5B9ULL);
     }
 
@@ -608,11 +572,10 @@ int main(int argc, char** argv) {
             ++y;
         }
 
-        // the opponent's last move: a cell that was empty on our previous turn and is theirs now
+        // find the opponent's last move
         static vector<int8_t> prevBoard;
         static int prevMe = 0, prevOurMove = -1;
         int lastOpp = -1;
-        // the board must be exactly our last position plus one opponent stone (no swap in between)
         bool oneNewStone = false;
         if ((int)prevBoard.size() == G.cells && prevMe == me) {
             int diff = 0;
@@ -632,8 +595,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (stones == 0 && n >= 5) {
-            // Opening: a modest edge-adjacent move that is not worth swapping.
-            move = 2 * n + 0;  // (2, 0)
+            move = 2 * n + 0;  // (2,0)
             decided = true;
         }
         if (!decided) {
@@ -653,7 +615,7 @@ int main(int argc, char** argv) {
         if (!decided) {
             int threat = immediateWin(b, other(me));
             if (threat >= 0) {
-                move = threat;  // block the opponent's one-move win
+                move = threat;  // block
                 decided = true;
             }
         }

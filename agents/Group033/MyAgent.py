@@ -11,14 +11,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = os.path.join(HERE, "mcts.cpp")
 BINARY = os.path.join(HERE, "mcts-hex")
 
-# Total thinking time we allow ourselves per game. The engine allows 5 minutes per player, but
-# speed is marked by rank, and in testing a 40 s budget (about 10 s actually used per game) still
-# beat every one of last year's bots. Raise it towards 285 for more strength, lower it for speed.
+# thinking time per game (seconds)
 TIME_BUDGET_S = 40
 
 
 def _binary_path() -> str:
-    """Use the prebuilt binary (made by build.sh); compile it to /tmp if it is missing."""
     if os.path.isfile(BINARY) and os.access(BINARY, os.X_OK):
         return BINARY
     fallback = os.path.join("/tmp", f"mcts-hex-{os.getuid()}")
@@ -31,8 +28,7 @@ def _binary_path() -> str:
 
 
 class MyAgent(AgentBase):
-    """Hex agent: Monte Carlo Tree Search (UCT + RAVE, shared tree over 8 threads) in C++ (mcts.cpp).
-    This class only forwards the board to the C++ process and reads back its move."""
+    """Sends the board to the C++ MCTS engine and returns its move."""
 
     def __init__(self, colour: Colour):
         super().__init__(colour)
@@ -71,7 +67,6 @@ class MyAgent(AgentBase):
         return Move(x, y)
 
     def __deepcopy__(self, memo):
-        # never copy the subprocess
         cls = self.__class__
         result = cls.__new__(cls)
         memo[id(self)] = result
