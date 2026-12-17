@@ -4,6 +4,8 @@
 // tree instead of 8 shallow ones. New nodes start with prior knowledge (bridges, contact with our
 // stones, answering the opponent's last move) stored as RAVE statistics.
 // Playouts: random fill that saves threatened bridges and threatened second-row edge templates.
+// Time: the subtree under the actual moves is kept between turns (tree reuse), and a search stops
+// early once the most-visited move can no longer be overtaken in the time left.
 //
 // Protocol (one request per line on stdin, one reply per line on stdout):
 //   request:  <R|B> <board> <turn> <ms_left>
@@ -125,6 +127,9 @@ struct Tree {
     atomic<bool> full{false};
     vector<int8_t> rootBoard;
     int rootPlayer = RED;
+    int root = 0;                 // index of the current root (changes when a subtree is reused)
+    atomic<bool> stop{false};     // set when the best move can no longer change
+    bool valid = false;           // the tree belongs to the game in progress
 
     void reserve(size_t n) {
         pool.reset(new Node[n]);
@@ -308,9 +313,9 @@ struct Searcher {
     void iterate(Tree& T) {
         board = T.rootBoard;
         path.clear();
-        int idx = 0, p = T.rootPlayer, last = -1;
-        path.push_back(0);
-        addf(T.pool[0].visits, 1.f);
+        int idx = T.root, p = T.rootPlayer, last = -1;
+        path.push_back(idx);
+        addf(T.pool[idx].visits, 1.f);
 
         while (true) {
             int first = T.pool[idx].firstChild.load(memory_order_acquire);
@@ -352,14 +357,50 @@ struct Searcher {
         }
     }
 
-    long run(Tree& T, Clock::time_point deadline) {
+    // 'checker' (thread 0) also decides whether to stop early.
+    long run(Tree& T, Clock::time_point start, Clock::time_point deadline, bool checker) {
         long iters = 0;
-        while (true) {
+        const float rootStart = T.pool[T.root].visits.load(memory_order_relaxed);
+        int batches = 0;
+        while (!T.stop.load(memory_order_relaxed)) {
             for (int k = 0; k < 64; ++k) iterate(T);
             iters += 64;
-            if (Clock::now() >= deadline) break;
+            Clock::time_point now = Clock::now();
+            if (now >= deadline) break;
+            if (checker && (++batches & 15) == 0 && canStopEarly(T, start, now, deadline, rootStart))
+                T.stop.store(true, memory_order_relaxed);
         }
         return iters;
+    }
+
+    // Early stop: the most-visited move cannot be overtaken in the time left, or the result is
+    // already clear either way. Only after a quarter of the budget, so short searches are unchanged.
+    static bool canStopEarly(Tree& T, Clock::time_point start, Clock::time_point now, Clock::time_point deadline,
+                             float rootStart) {
+        double used = chrono::duration<double>(now - start).count();
+        double total = chrono::duration<double>(deadline - start).count();
+        if (used < 0.25 * total) return false;
+        const Node& rt = T.pool[T.root];
+        int first = rt.firstChild.load(memory_order_acquire);
+        if (first < 0 || rt.numChildren < 2) return first >= 0;
+        float best = -1.f, second = -1.f, bestWins = 0.f;
+        for (int i = 0; i < rt.numChildren; ++i) {
+            const Node& ch = T.pool[first + i];
+            float v = ch.visits.load(memory_order_relaxed);
+            if (v > best) {
+                second = best;
+                best = v;
+                bestWins = ch.wins.load(memory_order_relaxed);
+            } else if (v > second) {
+                second = v;
+            }
+        }
+        double rate = (rt.visits.load(memory_order_relaxed) - rootStart) / max(1e-3, used);
+        double remaining = rate * (total - used);
+        if (best - second > remaining) return true;
+        double wr = bestWins / max(1.f, best);
+        if (best > 20000.f && (wr > 0.97 || wr < 0.03) && used > 0.5 * total) return true;
+        return false;
     }
 };
 
@@ -372,25 +413,62 @@ struct Searcher {
 
 static Tree TREE;
 
-static int parallelSearch(vector<Searcher>& W, const vector<int8_t>& b, int player, int lastMove, double seconds) {
-    Clock::time_point deadline = Clock::now() + chrono::duration_cast<Clock::duration>(chrono::duration<double>(seconds));
+// Child of node 'idx' reached by playing 'move', or -1.
+static int childWithMove(Tree& T, int idx, int move) {
+    int first = T.pool[idx].firstChild.load();
+    if (first < 0) return -1;
+    for (int i = 0; i < T.pool[idx].numChildren; ++i)
+        if (T.pool[first + i].move == move) return first + i;
+    return -1;
+}
+
+// ourMove / oppMove: the two moves played since the previous search (-1 if unknown); when both are
+// known and that part of the old tree was explored, the search continues from it (tree reuse).
+static int parallelSearch(vector<Searcher>& W, const vector<int8_t>& b, int player, int lastMove, double seconds,
+                          int ourMove = -1, int oppMove = -1) {
+    Clock::time_point start = Clock::now();
+    Clock::time_point deadline = start + chrono::duration_cast<Clock::duration>(chrono::duration<double>(seconds));
     Tree& T = TREE;
     if (!T.pool) T.reserve(POOL_NODES);
-    T.used.store(0);
-    T.full.store(false);
+
+    int reuse = -1;
+    // reuse only if the old root position + our move + their move is exactly this position
+    bool samePath = T.valid && ourMove >= 0 && oppMove >= 0 && T.rootPlayer == player &&
+                    (int)T.rootBoard.size() == G.cells && T.rootBoard[ourMove] == EMPTY && T.rootBoard[oppMove] == EMPTY;
+    if (samePath) {
+        vector<int8_t> expect = T.rootBoard;
+        expect[ourMove] = (int8_t)player;
+        expect[oppMove] = (int8_t)other(player);
+        samePath = (expect == b);
+    }
+    if (samePath && T.used.load() < T.cap / 2) {
+        int a = childWithMove(T, T.root, ourMove);
+        if (a >= 0) reuse = childWithMove(T, a, oppMove);
+        if (reuse >= 0 && T.pool[reuse].firstChild.load() < 0) reuse = -1;
+    }
     T.rootBoard = b;
     T.rootPlayer = player;
-    long r = T.alloc(1);
-    T.initNode((size_t)r, -1);
-    expandNode(T, 0, b, player, lastMove);
+    T.stop.store(false);
+    if (reuse >= 0) {
+        T.root = reuse;
+    } else {
+        T.used.store(0);
+        T.full.store(false);
+        long r = T.alloc(1);
+        T.initNode((size_t)r, -1);
+        T.root = (int)r;
+        expandNode(T, T.root, b, player, lastMove);
+    }
+    T.valid = true;
+    const float reusedVisits = T.pool[T.root].visits.load();
 
     vector<long> iters(W.size(), 0);
     vector<thread> th;
-    for (size_t t = 1; t < W.size(); ++t) th.emplace_back([&, t] { iters[t] = W[t].run(T, deadline); });
-    iters[0] = W[0].run(T, deadline);
+    for (size_t t = 1; t < W.size(); ++t) th.emplace_back([&, t] { iters[t] = W[t].run(T, start, deadline, false); });
+    iters[0] = W[0].run(T, start, deadline, true);
     for (auto& x : th) x.join();
 
-    const Node& root = T.pool[0];
+    const Node& root = T.pool[T.root];
     int first = root.firstChild.load();
     int best = -1;
     float bestN = -1.f, bestWins = 0.f;
@@ -406,8 +484,11 @@ static int parallelSearch(vector<Searcher>& W, const vector<int8_t>& b, int play
     if (getenv("HEX_MCTS_DEBUG") && best >= 0) {
         long total = 0;
         for (long x : iters) total += x;
-        fprintf(stderr, "[mcts] threads=%zu iters=%ld nodes=%zu budget=%.2fs move=(%d,%d) winrate=%.3f\n", W.size(),
-                total, (size_t)min(T.used.load(), T.cap), seconds, best / G.n, best % G.n, bestWins / max(1.f, bestN));
+        double took = chrono::duration<double>(Clock::now() - start).count();
+        fprintf(stderr,
+                "[mcts] threads=%zu iters=%ld reused=%.0f nodes=%zu budget=%.2fs used=%.2fs move=(%d,%d) winrate=%.3f\n",
+                W.size(), total, reusedVisits, (size_t)min(T.used.load(), T.cap), seconds, took, best / G.n,
+                best % G.n, bestWins / max(1.f, bestN));
     }
     return best;
 }
@@ -480,7 +561,16 @@ int main(int argc, char** argv) {
 
         // the opponent's last move: a cell that was empty on our previous turn and is theirs now
         static vector<int8_t> prevBoard;
+        static int prevMe = 0, prevOurMove = -1;
         int lastOpp = -1;
+        // the board must be exactly our last position plus one opponent stone (no swap in between)
+        bool oneNewStone = false;
+        if ((int)prevBoard.size() == G.cells && prevMe == me) {
+            int diff = 0;
+            for (int c = 0; c < G.cells; ++c)
+                if (prevBoard[c] != b[c]) ++diff;
+            oneNewStone = (diff == 1);
+        }
         if ((int)prevBoard.size() == G.cells)
             for (int c = 0; c < G.cells; ++c)
                 if (prevBoard[c] == EMPTY && b[c] == other(me)) lastOpp = c;
@@ -518,7 +608,8 @@ int main(int argc, char** argv) {
             budget = min(budget, 15.0);
             budget = min(budget, max(0.05, secLeft - 3.0));
             budget = max(budget, 0.05);
-            move = parallelSearch(workers, b, me, lastOpp, budget);
+            move = parallelSearch(workers, b, me, lastOpp, budget, oneNewStone ? prevOurMove : -1,
+                                  oneNewStone ? lastOpp : -1);
         }
         if (move < 0 || b[move] != EMPTY) {
             for (int c = 0; c < G.cells; ++c)
@@ -529,6 +620,8 @@ int main(int argc, char** argv) {
         }
         prevBoard = b;
         if (move >= 0 && move < G.cells) prevBoard[move] = (int8_t)me;
+        prevMe = me;
+        prevOurMove = move;
         cout << fmt(move) << endl;
     }
     return 0;
