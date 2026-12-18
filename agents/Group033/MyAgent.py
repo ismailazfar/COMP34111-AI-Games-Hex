@@ -12,7 +12,7 @@ SOURCE = os.path.join(HERE, "mcts.cpp")
 BINARY = os.path.join(HERE, "mcts-hex")
 
 # thinking time per game (seconds)
-TIME_BUDGET_S = 40
+TIME_BUDGET_S = 16
 
 
 def _binary_path() -> str:
