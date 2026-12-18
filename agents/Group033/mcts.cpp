@@ -205,7 +205,6 @@ struct Searcher {
 
     int select(Tree& T, int idx, int first) {
         const Node& parent = T.pool[idx];
-        const float logN = logf(parent.visits.load(memory_order_relaxed) + 1.f);
         int best = -1;
         float bestVal = -1e9f;
         for (int i = 0; i < parent.numChildren; ++i) {
@@ -216,8 +215,7 @@ struct Searcher {
             float q = v > 0 ? w / v : 0.5f;
             float r = rv > 0 ? rw / rv : 0.5f;
             float beta = rv / (rv + v + rv * v / 1500.f + 1e-6f);
-            float explore = 0.25f * sqrtf(logN / (v + 1.f));
-            float val = (1.f - beta) * q + beta * r + explore + 0.0001f * rng.below(10);
+            float val = (1.f - beta) * q + beta * r + 0.0001f * rng.below(10);
             if (val > bestVal) {
                 bestVal = val;
                 best = ci;
